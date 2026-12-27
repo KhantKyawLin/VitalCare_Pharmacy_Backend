@@ -94,39 +94,34 @@ class AdminPOSController extends Controller
 
     #[OA\Post(
         path: '/api/admin/pos/checkout',
-        summary: 'Process in-store POS checkout with automated FEFO batch allocation & receipt generation',
+        summary: 'Process in-store POS checkout with server-calculated pricing & automated FEFO batch allocation',
         tags: ['Admin POS'],
         security: [['bearerAuth' => []]],
         requestBody: new OA\RequestBody(
             required: true,
             content: new OA\JsonContent(
-                required: ['items', 'payment_method', 'total_order_amount', 'discount_amount', 'tax_amount'],
+                required: ['items', 'payment_method'],
                 properties: [
                     new OA\Property(
                         property: 'items',
                         type: 'array',
                         items: new OA\Items(
                             type: 'object',
-                            required: ['product_id', 'quantity', 'price', 'subtotal'],
+                            required: ['product_id', 'quantity'],
                             properties: [
                                 new OA\Property(property: 'product_id', type: 'integer', example: 1),
                                 new OA\Property(property: 'quantity', type: 'integer', example: 2),
-                                new OA\Property(property: 'price', type: 'number', example: 15.00),
-                                new OA\Property(property: 'subtotal', type: 'number', example: 30.00),
                             ]
                         )
                     ),
                     new OA\Property(property: 'payment_method', type: 'string', example: 'Cash'),
-                    new OA\Property(property: 'total_order_amount', type: 'number', example: 30.00),
-                    new OA\Property(property: 'discount_amount', type: 'number', example: 0.00),
-                    new OA\Property(property: 'tax_amount', type: 'number', example: 1.50),
-                    new OA\Property(property: 'received_amount', type: 'number', example: 50.00),
-                    new OA\Property(property: 'change_return', type: 'number', example: 18.50),
+                    new OA\Property(property: 'received_amount', type: 'number', example: 5000.00),
                 ]
             )
         ),
         responses: [
-            new OA\Response(response: 200, description: 'POS sale recorded with receipt number and FEFO batch deductions'),
+            new OA\Response(response: 201, description: 'POS sale recorded with receipt number and FEFO batch deductions'),
+            new OA\Response(response: 403, description: 'Forbidden — requires orders.manage permission'),
             new OA\Response(response: 422, description: 'Validation error or insufficient stock')
         ]
     )]
@@ -136,47 +131,167 @@ class AdminPOSController extends Controller
             'items' => 'required|array|min:1',
             'items.*.product_id' => 'required|exists:products,id',
             'items.*.quantity' => 'required|integer|min:1',
-            'items.*.price' => 'required|numeric|min:0',
-            'items.*.subtotal' => 'required|numeric|min:0',
+            'items.*.isGift' => 'nullable|boolean',
+            'items.*.is_gift' => 'nullable|boolean',
+            'items.*.parent_id' => 'nullable|integer',
             'payment_method' => 'required|string',
-            'total_order_amount' => 'required|numeric|min:0',
-            'discount_amount' => 'required|numeric|min:0',
-            'tax_amount' => 'required|numeric|min:0',
             'received_amount' => 'nullable|numeric|min:0',
-            'change_return' => 'nullable|numeric|min:0',
         ]);
 
         if ($validator->fails()) {
             return response()->json(['status' => 'error', 'errors' => $validator->errors()], 422);
         }
 
+        // Separate paid items from client gift rows — never trust client-supplied prices or unentitled gifts
+        $regularQuantities = [];
+        $requestedGifts = [];
+        $clientSentGiftFlags = false;
+
+        foreach ($request->items as $rawItem) {
+            if (array_key_exists('isGift', $rawItem) || array_key_exists('is_gift', $rawItem)) {
+                $clientSentGiftFlags = true;
+            }
+            $isGiftRow = !empty($rawItem['isGift']) || !empty($rawItem['is_gift']);
+            $pid = (int) $rawItem['product_id'];
+            $qty = (int) $rawItem['quantity'];
+
+            if ($isGiftRow) {
+                $parentKey = isset($rawItem['parent_id']) ? ((int) $rawItem['parent_id'] . ':' . $pid) : ('any:' . $pid);
+                $requestedGifts[$parentKey] = ($requestedGifts[$parentKey] ?? 0) + $qty;
+            } else {
+                $regularQuantities[$pid] = ($regularQuantities[$pid] ?? 0) + $qty;
+            }
+        }
+
+        if (empty($regularQuantities)) {
+            return response()->json([
+                'status' => 'error',
+                'message' => 'At least one paid item is required to complete checkout.'
+            ], 422);
+        }
+
         DB::beginTransaction();
         try {
             $stockErrors = [];
             $itemsToCreate = [];
-            
-            // --- Race Condition Prevention: Pessimistic Locking ---
-            // 1. Get unique product IDs and sort them to prevent deadlocks
-            $productIds = collect($request->items)->pluck('product_id')->unique()->sort()->values();
-            
-            // 2. Lock products for update
-            $products = Product::whereIn('id', $productIds)->lockForUpdate()->get()->keyBy('id');
 
-            // 3. Re-verify stock via FEFO inside the transaction lock
-            foreach ($request->items as $item) {
-                $product = $products->get($item['product_id']);
+            // --- Race Condition Prevention: Pessimistic Locking ---
+            $paidProductIds = collect(array_keys($regularQuantities))->values();
+            $giftProductIds = \App\Models\PromotionProduct::whereIn('product_id', $paidProductIds)
+                ->join('promotions', 'promotion_products.promotion_id', '=', 'promotions.id')
+                ->where('promotions.is_active', true)
+                ->where('promotions.start_date', '<=', now())
+                ->where('promotions.end_date', '>=', now())
+                ->whereNotNull('promotions.gift_product_id')
+                ->pluck('promotions.gift_product_id');
+
+            $allProductIds = $paidProductIds->concat($giftProductIds)->map(fn($id) => (int) $id)->unique()->sort()->values();
+
+            // Lock all involved products in sorted ID order and load active promotions
+            $products = Product::with([
+                'latestMovement',
+                'promotions' => function ($q) {
+                    $q->where('is_active', true)
+                      ->where('start_date', '<=', now())
+                      ->where('end_date', '>=', now());
+                }
+            ])->whereIn('id', $allProductIds)->lockForUpdate()->get()->keyBy('id');
+
+            // --- Server-Side Price, Promotion, and Total Calculation ---
+            $computedLines = [];
+            $paidSubtotal = 0.0;
+            $itemDiscountTotal = 0.0;
+            $giftDiscountValue = 0.0;
+            $hasItemLevelPromo = false;
+
+            foreach ($regularQuantities as $productId => $qty) {
+                $product = $products->get($productId);
                 if (!$product) {
-                    $stockErrors[] = "Product ID {$item['product_id']} not found.";
+                    $stockErrors[] = "Product ID {$productId} not found.";
                     continue;
                 }
 
-                // Run FEFO stock allocation (Aligns POS with Online checkout!)
-                $allocation = $allocateFefoStock->execute($product, $item['quantity']);
+                $originalPrice = (float) $product->getEffectivePrice();
+                $finalUnitPrice = $originalPrice;
+                $promo = $product->promotions->first();
+
+                if ($promo) {
+                    if ($promo->type === 'percentage') {
+                        $unitDiscount = $originalPrice * ((float) $promo->discount_value / 100);
+                        if ($promo->max_discount_amount && $unitDiscount > (float) $promo->max_discount_amount) {
+                            $unitDiscount = (float) $promo->max_discount_amount;
+                        }
+                        $finalUnitPrice = max(0.0, $originalPrice - $unitDiscount);
+                    } elseif ($promo->type === 'fixed_amount') {
+                        $finalUnitPrice = max(0.0, $originalPrice - (float) $promo->discount_value);
+                    }
+                }
+
+                if ($finalUnitPrice < $originalPrice) {
+                    $hasItemLevelPromo = true;
+                    $itemDiscountTotal += ($originalPrice - $finalUnitPrice) * $qty;
+                }
+
+                $paidSubtotal += ($finalUnitPrice * $qty);
+
+                $computedLines[] = [
+                    'product_id' => $product->id,
+                    'quantity' => $qty,
+                    'price' => round($finalUnitPrice, 2),
+                    'original_price' => round($originalPrice, 2),
+                    'is_gift' => false,
+                ];
+
+                // Server-verified BOGO / Free Gift entitlement
+                if ($promo && in_array($promo->type, ['buy_one_get_one', 'buy_one_get_gift'], true)) {
+                    $minQty = max(1, (int) ($promo->min_qty_requirement ?: 1));
+                    $giftQtyPerSet = (int) ($promo->gift_qty ?: ($promo->type === 'buy_one_get_one' ? 1 : 0));
+
+                    if ($qty >= $minQty && $giftQtyPerSet > 0) {
+                        $maxGiftQty = intdiv($qty, $minQty) * $giftQtyPerSet;
+                        $giftProdId = $promo->type === 'buy_one_get_one' ? $product->id : (int) $promo->gift_product_id;
+                        $giftProduct = $giftProdId ? $products->get($giftProdId) : null;
+
+                        if ($giftProduct && $maxGiftQty > 0) {
+                            if ($clientSentGiftFlags) {
+                                $clientReq = $requestedGifts["{$product->id}:{$giftProdId}"] ?? $requestedGifts["any:{$giftProdId}"] ?? 0;
+                                $desiredGiftQty = min($clientReq, $maxGiftQty);
+                            } else {
+                                $desiredGiftQty = $maxGiftQty;
+                            }
+
+                            if ($desiredGiftQty > 0) {
+                                $giftOriginalPrice = (float) $giftProduct->getEffectivePrice();
+                                $hasItemLevelPromo = true;
+                                $giftDiscountValue += ($giftOriginalPrice * $desiredGiftQty);
+
+                                $computedLines[] = [
+                                    'product_id' => $giftProduct->id,
+                                    'quantity' => $desiredGiftQty,
+                                    'price' => 0.0,
+                                    'original_price' => round($giftOriginalPrice, 2),
+                                    'is_gift' => true,
+                                ];
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Re-verify stock via FEFO inside the transaction lock
+            foreach ($computedLines as $line) {
+                $product = $products->get($line['product_id']);
+                if (!$product) {
+                    $stockErrors[] = "Product ID {$line['product_id']} not found.";
+                    continue;
+                }
+
+                $allocation = $allocateFefoStock->execute($product, $line['quantity']);
 
                 if ($allocation['unmet_quantity'] > 0) {
-                    $stockErrors[] = "{$product->name} — only {$allocation['available']} unexpired stock available, but {$item['quantity']} requested.";
+                    $stockErrors[] = "{$product->name} — only {$allocation['available']} unexpired stock available, but {$line['quantity']} requested.";
                 } else {
-                    $itemsToCreate[] = array_merge($item, [
+                    $itemsToCreate[] = array_merge($line, [
                         'fefo_batches' => $allocation['batches']
                     ]);
                 }
@@ -191,18 +306,59 @@ class AdminPOSController extends Controller
                 ], 422);
             }
 
+            // Order-level promotion (applies only when no item-level promotion is active)
+            $orderDiscount = 0.0;
+            if (!$hasItemLevelPromo) {
+                $orderPromo = \App\Models\Promotion::where('is_active', true)
+                    ->where('promotion_scope', 'order')
+                    ->where('start_date', '<=', now())
+                    ->where('end_date', '>=', now())
+                    ->where('min_order_value', '<=', $paidSubtotal)
+                    ->first();
+
+                if ($orderPromo) {
+                    $val = (float) $orderPromo->discount_value;
+                    if ($orderPromo->type === 'percentage') {
+                        $orderDiscount = $paidSubtotal * ($val / 100);
+                        if ($orderPromo->max_discount_amount && $orderDiscount > (float) $orderPromo->max_discount_amount) {
+                            $orderDiscount = (float) $orderPromo->max_discount_amount;
+                        }
+                    } elseif ($orderPromo->type === 'fixed_amount') {
+                        $orderDiscount = min($paidSubtotal, $val);
+                    }
+                }
+            }
+
+            $grandTotal = max(0.0, round($paidSubtotal - $orderDiscount, 2));
+            $totalDiscount = round($itemDiscountTotal + $giftDiscountValue + $orderDiscount, 2);
+            $taxAmount = 0.0;
+
+            $isCash = strtolower(trim($request->payment_method)) === 'cash';
+            if ($isCash && $request->filled('received_amount') && ((float) $request->received_amount + 0.01) < $grandTotal) {
+                DB::rollBack();
+                return response()->json([
+                    'status' => 'error',
+                    'message' => 'Received amount must be greater than or equal to the order total (' . number_format($grandTotal, 2) . ' Ks).'
+                ], 422);
+            }
+
+            $receivedAmount = $isCash && $request->filled('received_amount')
+                ? round((float) $request->received_amount, 2)
+                : $grandTotal;
+            $changeReturn = max(0.0, round($receivedAmount - $grandTotal, 2));
+
             // Generate a unique receipt number
             $receiptNumber = 'VCP-' . strtoupper(Str::random(8)) . '-' . time();
 
-            // Create the order
+            // Create the order using server-calculated amounts only
             $order = Order::create([
                 'user_id' => null, // Walk-in customer
                 'order_type' => 'walk-in',
-                'total_amount' => $request->total_order_amount,
-                'discount_amount' => $request->discount_amount,
-                'tax_amount' => $request->tax_amount,
-                'received_amount' => $request->received_amount,
-                'change_return' => $request->change_return,
+                'total_amount' => $grandTotal,
+                'discount_amount' => $totalDiscount,
+                'tax_amount' => $taxAmount,
+                'received_amount' => $receivedAmount,
+                'change_return' => $changeReturn,
                 'status' => 'completed',
                 'deliver_status' => 'delivered',
                 'payment_status' => 'paid',
@@ -222,17 +378,16 @@ class AdminPOSController extends Controller
                     ->first();
                 
                 $costPrice = $latestBatch ? $latestBatch->purchase_price : 0;
-                $standardPrice = $product ? $product->price : $item['price'];
 
-                // 1. Create OrderProduct record with original price and cost tracking
+                // 1. Create OrderProduct record with server-verified price and cost tracking
                 $op = OrderProduct::create([
                     'order_id' => $order->id,
                     'product_id' => $item['product_id'],
                     'quantity' => $item['quantity'],
                     'price' => $item['price'],
-                    'original_price' => $standardPrice,
+                    'original_price' => $item['original_price'],
                     'purchase_price' => $costPrice,
-                    'is_gift' => isset($item['isGift']) && $item['isGift'],
+                    'is_gift' => !empty($item['is_gift']),
                 ]);
 
                 // 2. Insert batch consumption mappings (Guarantees database consistency!)

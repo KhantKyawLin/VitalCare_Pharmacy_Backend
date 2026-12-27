@@ -127,7 +127,7 @@ Route::group([
     Route::get('dashboard', [AdminDashboardController::class, 'index'])
         ->middleware('permission:dashboard.view');
 
-    Route::get('notifications/alerts', [AdminNotificationController::class, 'getAlerts']);
+    Route::get('notifications/alerts', [AdminNotificationController::class, 'getAlerts'])->middleware('permission:orders.manage,inventory.manage,dashboard.view');
 
     // --- Site Settings (admin only) ---
     Route::get('site-settings', [AdminDashboardController::class, 'getSettings'])
@@ -234,8 +234,8 @@ Route::group([
     });
 
     // --- POS (admin + staff) ---
-    Route::get('pos/search', [App\Http\Controllers\Admin\AdminPOSController::class, 'search']);
-    Route::post('pos/checkout', [App\Http\Controllers\Admin\AdminPOSController::class, 'checkout']);
+    Route::get('pos/search', [App\Http\Controllers\Admin\AdminPOSController::class, 'search'])->middleware('permission:orders.manage');
+    Route::post('pos/checkout', [App\Http\Controllers\Admin\AdminPOSController::class, 'checkout'])->middleware('permission:orders.manage');
 
     // --- Users (admin only - view & delete, no edit) ---
     Route::group(['middleware' => 'permission:users.view'], function () {
