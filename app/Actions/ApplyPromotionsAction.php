@@ -53,8 +53,11 @@ class ApplyPromotionsAction
 
         // Free Gifts/BOGO calculations
         if ($promo) {
-            if ($promo->type === 'buy_one_get_one') {
-                $giftQty = $quantity;
+            $minQty = max(1, (int) ($promo->min_qty_requirement ?: 1));
+            $giftPerSet = (int) ($promo->gift_qty ?: 1);
+
+            if ($promo->type === 'buy_one_get_one' && $quantity >= $minQty && $giftPerSet > 0) {
+                $giftQty = intdiv($quantity, $minQty) * $giftPerSet;
                 $items[] = [
                     'product_id' => $product->id,
                     'quantity' => $giftQty,
@@ -63,15 +66,15 @@ class ApplyPromotionsAction
                     'purchase_price' => $costPrice,
                     'is_gift' => true,
                 ];
-            } elseif ($promo->type === 'buy_one_get_gift' && $promo->gift_product_id) {
+            } elseif ($promo->type === 'buy_one_get_gift' && $promo->gift_product_id && $quantity >= $minQty && $giftPerSet > 0) {
                 $giftProduct = $products->get($promo->gift_product_id);
                 if ($giftProduct) {
-                    $giftQty = $quantity * ($promo->gift_qty ?: 1);
+                    $giftQty = intdiv($quantity, $minQty) * $giftPerSet;
                     $items[] = [
                         'product_id' => $giftProduct->id,
                         'quantity' => $giftQty,
                         'price' => 0,
-                        'original_price' => $giftProduct->price,
+                        'original_price' => $giftProduct->getEffectivePrice(),
                         'purchase_price' => 0,
                         'is_gift' => true,
                     ];

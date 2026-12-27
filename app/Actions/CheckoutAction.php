@@ -66,13 +66,16 @@ class CheckoutAction
                 $q->active();
             }])->whereIn('id', $allNeededProductIds)->lockForUpdate()->get()->keyBy('id');
 
-            // 2. Iterate Cart Items
+            // 2. Iterate Cart Items (track reserved batch units across paid + BOGO/gift lines)
+            $reservedByBatch = [];
             foreach ($cart->items as $item) {
                 $product = $products->get($item->product_id);
                 if (!$product) continue;
 
+                $reservedSnapshot = $reservedByBatch;
+
                 // Validate and allocate FEFO unexpired stock
-                $allocation = $this->allocateFefoStock->execute($product, $item->quantity);
+                $allocation = $this->allocateFefoStock->execute($product, $item->quantity, $reservedByBatch);
 
                 if ($allocation['unmet_quantity'] > 0) {
                     $stockErrors[] = "{$product->name} — only {$allocation['available']} unexpired stock available, but {$item->quantity} requested.";
@@ -82,15 +85,24 @@ class CheckoutAction
                 // Process item-level promotions
                 $calculatedItems = $this->applyPromotions->execute($product, $item->quantity, $products);
 
-                // Double check gift stocks to prevent backend errors (fixed original bug!)
+                // Validate gift stocks against remaining unreserved batch units
+                $pendingCalculatedItems = [];
                 foreach ($calculatedItems as $calculatedItem) {
                     if ($calculatedItem['is_gift']) {
+                        $giftProduct = $products->get($calculatedItem['product_id']);
+                        if (!$giftProduct) {
+                            $reservedByBatch = $reservedSnapshot;
+                            $stockErrors[] = "Free gift product attached to {$product->name} is unavailable.";
+                            continue 2;
+                        }
                         $giftAlloc = $this->allocateFefoStock->execute(
-                            $products->get($calculatedItem['product_id']),
-                            $calculatedItem['quantity']
+                            $giftProduct,
+                            $calculatedItem['quantity'],
+                            $reservedByBatch
                         );
                         if ($giftAlloc['unmet_quantity'] > 0) {
-                            $stockErrors[] = "Insufficient stock for free gift promotion attached to {$product->name}.";
+                            $reservedByBatch = $reservedSnapshot;
+                            $stockErrors[] = "Insufficient stock for free gift promotion attached to {$product->name} (only {$giftAlloc['available']} remaining, {$calculatedItem['quantity']} needed).";
                             continue 2;
                         }
                         $calculatedItem['fefo_batches'] = $giftAlloc['batches'];
@@ -98,10 +110,13 @@ class CheckoutAction
                         $calculatedItem['fefo_batches'] = $allocation['batches'];
                     }
 
-                    $totalAmount += ($calculatedItem['price'] * $calculatedItem['quantity']);
-                    $totalDiscount += ($calculatedItem['original_price'] - $calculatedItem['price']) * $calculatedItem['quantity'];
-                    
-                    $orderItemsToCreate[] = $calculatedItem;
+                    $pendingCalculatedItems[] = $calculatedItem;
+                }
+
+                foreach ($pendingCalculatedItems as $readyItem) {
+                    $totalAmount += ($readyItem['price'] * $readyItem['quantity']);
+                    $totalDiscount += ($readyItem['original_price'] - $readyItem['price']) * $readyItem['quantity'];
+                    $orderItemsToCreate[] = $readyItem;
                 }
             }
 

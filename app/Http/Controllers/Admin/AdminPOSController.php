@@ -278,7 +278,8 @@ class AdminPOSController extends Controller
                 }
             }
 
-            // Re-verify stock via FEFO inside the transaction lock
+            // Re-verify stock via FEFO inside the transaction lock (tracking batch reservations across paid + BOGO/gift lines)
+            $reservedByBatch = [];
             foreach ($computedLines as $line) {
                 $product = $products->get($line['product_id']);
                 if (!$product) {
@@ -286,10 +287,11 @@ class AdminPOSController extends Controller
                     continue;
                 }
 
-                $allocation = $allocateFefoStock->execute($product, $line['quantity']);
+                $allocation = $allocateFefoStock->execute($product, $line['quantity'], $reservedByBatch);
 
                 if ($allocation['unmet_quantity'] > 0) {
-                    $stockErrors[] = "{$product->name} — only {$allocation['available']} unexpired stock available, but {$line['quantity']} requested.";
+                    $label = !empty($line['is_gift']) ? "{$product->name} (Free Gift)" : $product->name;
+                    $stockErrors[] = "{$label} — only {$allocation['available']} unexpired stock remaining, but {$line['quantity']} requested.";
                 } else {
                     $itemsToCreate[] = array_merge($line, [
                         'fefo_batches' => $allocation['batches']
